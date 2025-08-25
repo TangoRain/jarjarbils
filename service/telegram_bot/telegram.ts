@@ -1,4 +1,5 @@
 import { ChatOpenAI } from "@langchain/openai";
+import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import {
   ChatPromptTemplate,
   MessagesPlaceholder,
@@ -6,6 +7,11 @@ import {
 
 import type NodeCache from "node-cache";
 import TelegramBot from "node-telegram-bot-api";
+import { RunnableWithMessageHistory } from "@langchain/core/runnables";
+import { InMemoryChatMessageHistory } from "@langchain/core/chat_history";
+
+export const sessions = new Map<string, InMemoryChatMessageHistory>();
+
 export class Bot extends TelegramBot {
   cache: NodeCache;
   constructor(cache: NodeCache) {
@@ -25,33 +31,66 @@ export class Bot extends TelegramBot {
     });
   }
 
+  private clear() {
+    return this.onText(/\clear/, (msg) => {
+      sessions.set(msg.chat.id.toString(), new InMemoryChatMessageHistory());
+      this.sendMessage(msg.chat.id, "история очищена");
+    });
+  }
+
   private handleMessage() {
     return this.on("message", async (msg) => {
       if (msg.text?.startsWith("/")) return;
 
       console.log("создаем модель");
-      const model = new ChatOpenAI({
-        apiKey: Bun.env.OPENAI_KEY!,
-        model: "gpt-5",
-        configuration: {
-          baseURL: "https://openai.bytebridge.ru/v1/",
-        },
+      const model = new ChatGoogleGenerativeAI({
+        apiKey: Bun.env.GEMINI_KEY,
+        model: "gemini-2.5-pro",
+        baseUrl: "https://ne-phishing.ru/",
       });
+
+      // const model = new ChatOpenAI({
+      //   apiKey: Bun.env.OPENAI_KEY!,
+      //   model: "gpt-5",
+      //   configuration: {
+      //     baseURL: "https://openai.bytebridge.ru/v1/",
+      //   },
+      // });
 
       console.log("создаем промт");
       const prompt = ChatPromptTemplate.fromMessages([
         ["system", await Bun.file("promt.txt").text()],
+        new MessagesPlaceholder("history"),
         ["user", "{input}"],
       ]);
       console.log("делаем связь");
+
       const chain = prompt.pipe(model);
 
+      const aiWithHistory = new RunnableWithMessageHistory({
+        runnable: chain,
+        getMessageHistory: async (sessionId: string) => {
+          if (!sessions.has(sessionId)) {
+            sessions.set(sessionId, new InMemoryChatMessageHistory());
+          }
+          return sessions.get(sessionId)!;
+        },
+        inputMessagesKey: "input", // ключ, где лежит пользовательский ввод
+        historyMessagesKey: "history", // ключ, куда подставится история
+      });
       console.log("вызываем модель");
 
       this.sendChatAction(msg.chat.id, "typing");
-      const result = await chain.invoke({
-        input: msg.text ?? "",
-      });
+      const result = await aiWithHistory.invoke(
+        {
+          input: msg.text ?? "",
+        },
+        {
+          configurable: {
+            sessionId: msg.chat.id.toString(),
+          },
+        },
+      );
       console.log("ответ модели ", result.content);
       this.sendMessage(msg.chat.id, result.content.toString());
     });
